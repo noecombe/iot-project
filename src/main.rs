@@ -133,6 +133,11 @@ fn ms_since(start: u32) -> u32 {
 //   Tous les blocs suivants (B à F) sont DANS ce module. Commencer le module par
 //   `use super::*;` pour y voir tout ce qui est défini plus haut (constantes, modules,
 //   types, `ms_since`...).
+
+#[rtic::app(device = hal::pac, peripherals = true)]
+mod app {
+    use super::*;
+
 //
 // ---------------------------------------------------------------------------
 // B. Les ressources partagées
@@ -142,7 +147,13 @@ fn ms_since(start: u32) -> u32 {
 //   (entraînement ou reconnaissance) et « photo demandée ». Les tâches qui s'en servent
 //   les nomment dans leur attribut (shared = [...]) et les lisent ou les modifient avec
 //   `lock`. Au jalon 1, la structure peut rester vide.
-//
+
+    #[shared]
+    struct Shared {
+        training_mode: bool,
+        photo_asked: bool
+    }
+
 // ---------------------------------------------------------------------------
 // C. Les ressources locales (FOURNI)
 //
@@ -153,6 +164,15 @@ fn ms_since(start: u32) -> u32 {
 //       leds: Leds,
 //       btn: PC13<Input>,
 //       camera: Camera,
+
+    #[local]
+    struct Local {
+        delay: Delay,
+        leds: Leds,
+        btn: PC13<Input>,
+        camera: Camera
+    }
+
 //
 // ---------------------------------------------------------------------------
 // D. L'initialisation (FOURNI, sauf les ressources partagées)
@@ -161,63 +181,91 @@ fn ms_since(start: u32) -> u32 {
 //   structures (partagées, locales). Elle prépare la carte, vérifie la caméra, puis
 //   donne la valeur initiale de chaque ressource. Son contenu :
 //
-//       let mut cp = cx.core;
-//       // Compteur de cycles : durée des appuis sur le bouton et mesure des durées
-//       cp.DCB.enable_trace();
-//       cp.DWT.enable_cycle_counter();
-//
-//       let (mut delay, leds, btn, mut camera) = utils::init(cx.device);
-//
-//       // Vérification de la caméra : liaison SPI (ArduChip), puis capteur OV2640 (I2C)
-//       camera.reset(&mut delay).expect("SPI");
-//       let echo = camera.test_spi(0x55).expect("SPI");
-//       if echo != 0x55 {
-//           panic!("Camera : liaison SPI defectueuse (ecrit 0x55, relu 0x{:02X})", echo);
-//       }
-//       let (vid, pid) = camera.test_i2c().expect("I2C");
-//       if vid != 0x26 || (pid != 0x42 && pid != 0x41) {
-//           panic!("Camera : capteur OV2640 non detecte (VID 0x{:02X}, PID 0x{:02X})", vid, pid);
-//       }
-//       camera.init(&mut delay).expect("I2C");
-//       camera.configure(&OV2640_QVGA, &mut delay).expect("I2C");
-//       utils::set_orientation(&mut camera, pid, MIRROR_VIEW);
-//       println!(
-//           "Camera prete (OV2640, PID 0x{=u8:02X} = carte {=str}, 320 x 240, RGB565, vue {=str})",
-//           pid,
-//           if pid == 0x41 { "UC-C78" } else { "UC-474" },
-//           if MIRROR_VIEW { "miroir" } else { "reelle" }
-//       );
+    #[init]
+    fn init(cx: init::Context) -> (Shared, Local) {
+        let mut cp = cx.core;
+        // Compteur de cycles : durée des appuis sur le bouton et mesure des durées
+        cp.DCB.enable_trace();
+        cp.DWT.enable_cycle_counter();
+
+        let (mut delay, leds, btn, mut camera) = utils::init(cx.device);
+
+        // Vérification de la caméra : liaison SPI (ArduChip), puis capteur OV2640 (I2C)
+        camera.reset(&mut delay).expect("SPI");
+        let echo = camera.test_spi(0x55).expect("SPI");
+        if echo != 0x55 {
+            panic!("Camera : liaison SPI defectueuse (ecrit 0x55, relu 0x{:02X})", echo);
+        }
+        let (vid, pid) = camera.test_i2c().expect("I2C");
+        if vid != 0x26 || (pid != 0x42 && pid != 0x41) {
+            panic!("Camera : capteur OV2640 non detecte (VID 0x{:02X}, PID 0x{:02X})", vid, pid);
+        }
+        camera.init(&mut delay).expect("I2C");
+        camera.configure(&OV2640_QVGA, &mut delay).expect("I2C");
+        utils::set_orientation(&mut camera, pid, MIRROR_VIEW);
+        println!(
+            "Camera prete (OV2640, PID 0x{=u8:02X} = carte {=str}, 320 x 240, RGB565, vue {=str})",
+            pid,
+            if pid == 0x41 { "UC-C78" } else { "UC-474" },
+            if MIRROR_VIEW { "miroir" } else { "reelle" }
+        );
+    
+    
 //
 //   Puis, à écrire : renvoyer les deux structures, avec la valeur initiale de chaque
 //   ressource partagée et de chaque ressource locale.
 //
+        (
+            Shared {
+                training_mode: false,
+                photo_asked: false
+            },
+            Local {
+                delay,
+                leds,
+                btn,
+                camera
+            }
+        )
+    }
+
 // ---------------------------------------------------------------------------
 // E. La boucle principale : la tâche de fond `idle`
 //
 //   Une fonction marquée #[idle(...)], qui prend un `idle::Context` et ne se termine
 //   jamais (type de retour `!`). L'attribut nomme les ressources dont elle se sert :
 //   local = [...] et shared = [...]. On les retrouve dans `cx.local` et `cx.shared`.
+
+    #[idle(local = [delay, leds, btn, camera], shared = [training_mode, photo_asked])]
+    fn idle(mut cx: idle::Context) -> ! {
 //
 //   Tout au début de `idle`, avant toute utilisation de Burn : le tas (heap), 480 Ko de
 //   la RAM (la pile est dans la DTCM, voir memory.x). Pic mesuré pendant une étape
 //   d'entraînement : ~140 Ko. FOURNI :
 //
-//       {
-//           use core::mem::MaybeUninit;
-//           const ALLOCATION_BUFFER_SIZE: usize = 480 * 1024;
-//           static mut ALLOCATION_BUFFER: [MaybeUninit<u8>; ALLOCATION_BUFFER_SIZE] =
-//               [MaybeUninit::uninit(); ALLOCATION_BUFFER_SIZE];
-//           unsafe {
-//               ALLOCATOR.init(&raw mut ALLOCATION_BUFFER as usize, ALLOCATION_BUFFER_SIZE);
-//           }
-//       }
+        {
+            use core::mem::MaybeUninit;
+            const ALLOCATION_BUFFER_SIZE: usize = 480 * 1024;
+            static mut ALLOCATION_BUFFER: [MaybeUninit<u8>; ALLOCATION_BUFFER_SIZE] =
+                [MaybeUninit::uninit(); ALLOCATION_BUFFER_SIZE];
+            unsafe {
+             ALLOCATOR.init(&raw mut ALLOCATION_BUFFER as usize, ALLOCATION_BUFFER_SIZE);
+            }
+        }
 //
 //   Ensuite, la boucle principale (`loop`), en suivant les jalons :
+
+        loop {
+
 //
 //   Jalon 1 : en boucle, prendre une photo réduite (image::capture) et l'afficher
 //     (image::print_ascii). Vérifier que l'image est dans le bon sens et qu'elle
 //     change quand on bouge la main. Ensuite, ne prendre une photo qu'à la demande.
 //
+
+            let img = image::capture(cx.local.camera, cx.local.delay);
+            image::print_ascii(&img);
+
 //   Jalon 2 : à chaque tour de boucle, lire les ressources partagées (lock) :
 //     - mode changé (appui long) : afficher le mode. En entraînement, allumer la LED
 //       du premier geste à montrer (leds.show(classe)) ;
@@ -225,6 +273,11 @@ fn ms_since(start: u32) -> u32 {
 //       LED du geste attendu en entraînement, les trois en reconnaissance :
 //       leds.set(...)), puis photo, puis remettre la demande à false.
 //     Sinon, attendre un peu (delay.delay_ms(10u32)) avant le tour suivant.
+
+            let training_mode = cx.shared.training_mode.lock(|training_mode| *training_mode);
+            let photo_asked = cx.shared.photo_asked.lock(|photo_asked| *photo_asked);
+
+
 //
 //   Jalon 3 : mémoriser le fond au démarrage et à chaque changement de mode
 //     (detection::learn_background), après avoir laissé 2 s pour retirer la main.
@@ -267,3 +320,6 @@ fn ms_since(start: u32) -> u32 {
 //   Attention : tant que cette tâche n'existe pas, un appui sur le bouton bloque le
 //   programme (interruption sans tâche) : débrancher et rebrancher l'USB.
 // ============================================================================
+        }
+    }
+}
